@@ -54,6 +54,8 @@ services:
     image: joshuamcc/lds_stake_website_template_discordbot:latest
     env_file:
       - ./discordbot/.env
+    volumes:
+      - discord-state:/app/data/
     depends_on:
       backend:
         condition: service_healthy
@@ -65,3 +67,4 @@ volumes:
   backend-static:
   caddy-data:
   caddy-config:
+  discord-state:
