@@ -1,8 +1,14 @@
 from sqlmodel import Field, Relationship
+from sqlalchemy import Column, DateTime
 from typing import List
 from enum import IntEnum, auto
 from datetime import datetime, timezone
 from .base import BaseModel
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 class KanbanStages(IntEnum):
     SP_APPROVAL = 0
@@ -36,7 +42,10 @@ class CallingProposal(BaseModel, table=True):
     submitter: int = Field(foreign_key="user.id", index=True)
     is_release: bool = Field(default=False)
     submitted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(
+        default_factory=utc_now,
+        sa_column=Column(DateTime(timezone=True), onupdate=utc_now, nullable=False),
+    )
 
     # Relationships
     submitter_user: "User" = Relationship(back_populates="proposals_submitted")  # type: ignore

@@ -25,7 +25,7 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { apiErrorStatus, cn } from "@/lib/utils";
 import { KANBAN_STAGES, Permission, hasPermission, BUTTON_HOVER } from "@/lib/constants";
 import { CallingModal, type ProposalWithStage } from "./CallingModal";
-import type { KanbanBoard, CallingProposal, Ward, ApiUser } from "@/types";
+import type { KanbanBoard, CallingProposal, Ward, ApiUser, CallingProposalWithCounts } from "@/types";
 
 const STAGE_KEY_TO_COLUMN_ID: Record<string, string> = Object.fromEntries(
   KANBAN_STAGES.map((s) => [s.key, s.id]),
@@ -55,7 +55,7 @@ const COLUMNS = KANBAN_STAGES.map((s) => ({
 // ---------- DraggableCard ----------
 
 interface DraggableCardProps {
-  item: CallingProposal;
+  item: CallingProposalWithCounts;
   stageKey: string;
   canManage: boolean;
   wardName: string;
@@ -105,7 +105,7 @@ function DraggableCard({ item, stageKey, canManage, wardName, onOpen }: Draggabl
             </Badge>
             <Badge variant="default" className="text-xs font-normal">
               Updated: {" "}
-              {new Date(item.updated_at).toLocaleDateString("en-US", {
+              {new Date(item.last_moved).toLocaleDateString("en-US", {
                 month: "short",
                 day: "numeric",
               })}
@@ -178,10 +178,10 @@ export default function CallingSystem() {
   const [activeCard, setActiveCard] = useState<ProposalWithStage | null>(null);
 
   const columnItems = useMemo(() => {
-    const map = new Map<string, CallingProposal[]>();
+    const map = new Map<string, CallingProposalWithCounts[]>();
     for (const [key, proposals] of Object.entries(board)) {
       const colId = STAGE_KEY_TO_COLUMN_ID[key];
-      if (colId) map.set(colId, proposals as CallingProposal[]);
+      if (colId) map.set(colId, proposals);
     }
     return map;
   }, [board]);

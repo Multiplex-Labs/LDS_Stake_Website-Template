@@ -178,6 +178,7 @@ def test_update_proposal_and_permissions(client: TestClient, auth_headers, userp
     updated = r.json()
     assert updated["fname"] == "UpdatedJane"
     assert updated["lname"] == "UpdatedDoe"
+    assert updated["updated_at"] != proposal["updated_at"]
 
     # a nonauthorized user should not be able to update an existing proposal
     unauthorized_user, unauthorized_password = userpass

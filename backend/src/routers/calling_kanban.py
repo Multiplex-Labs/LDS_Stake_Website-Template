@@ -60,6 +60,7 @@ class CallingProposalWithCounts(BaseModel):
     stage_approval_count: int = Field(ge=0)
     stage_denial_count: int = Field(ge=0)
     current_stage_vote: bool | None
+    last_moved: datetime
 
     @classmethod
     def from_proposal(
@@ -68,6 +69,7 @@ class CallingProposalWithCounts(BaseModel):
         stage_approval_count: int,
         stage_denial_count: int,
         current_stage_vote: bool | None,
+        last_moved: datetime
     ) -> "CallingProposalWithCounts":
         return cls(
             id=proposal.id,
@@ -83,6 +85,7 @@ class CallingProposalWithCounts(BaseModel):
             stage_approval_count=stage_approval_count,
             stage_denial_count=stage_denial_count,
             current_stage_vote=current_stage_vote,
+            last_moved=last_moved
         )
 
 
@@ -212,8 +215,6 @@ def update_proposal(
     proposal.proposed_calling = proposal_data.proposed_calling
     proposal.ward_id = proposal_data.ward_id
     proposal.is_release = proposal_data.is_release
-    # updated_at is intentionally not modified: for DONE proposals it records the completion
-    # date, and editing metadata fields (name, calling, ward) should not change that timestamp.
 
     session.add(proposal)
     session.commit()
@@ -889,7 +890,9 @@ def get_kanban_board(
         if not updates:
             logger.warning("get_kanban_board: proposal %s has no KanbanUpdate rows; skipping", proposal.id)
             continue
-        stage = max(updates, key=lambda u: (u.updated_at, u.id)).to_stage
+        latest_update = max(updates, key=lambda u: (u.updated_at, u.id))
+        stage = latest_update.to_stage
+        last_moved = latest_update.updated_at
         if stage in board:
             proposal_approvals = approvals_by_proposal.get(proposal.id, [])
             approved, denied = _stage_scoped_approval_counts(updates, proposal_approvals, stage)
@@ -916,6 +919,7 @@ def get_kanban_board(
                 stage_approval_count=approved,
                 stage_denial_count=denied,
                 current_stage_vote=current_stage_vote,
+                last_moved=last_moved
             ))
     return board
 
