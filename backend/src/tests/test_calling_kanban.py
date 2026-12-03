@@ -19,7 +19,7 @@ from src.app import app
 
 
 @pytest.fixture(autouse=True)
-def mock_discord_bot():
+def mock_discord_bot(monkeypatch):
     """Ensure app.state.discord_bot is set for all kanban tests.
 
     The TestClient fixture in conftest does not trigger the lifespan event,
@@ -27,6 +27,8 @@ def mock_discord_bot():
     DiscordBotHandle (no env vars → enabled=False → all methods no-op) so
     every endpoint that calls request.app.state.discord_bot can proceed.
     """
+    monkeypatch.delenv("SP_APPROVAL_THRESHOLD", raising=False)
+    monkeypatch.delenv("HC_APPROVAL_THRESHOLD", raising=False)
     app.state.discord_bot = DiscordBotHandle()
 
 
@@ -285,6 +287,17 @@ def test_kanban_flow_call(
     db_session.add(fc_usercalling)
     db_session.commit()
 
+    # Create a second counselor; all three stake presidency votes are required.
+    second_counselor, sc_pass = create_user()
+    db_session.add(second_counselor)
+    db_session.commit()
+    db_session.refresh(second_counselor)
+
+    sc_calling = db_session.exec(select(Calling).where(Calling.name == "Stake Second Counselor")).first()
+    assert sc_calling is not None, "Stake Second Counselor calling must exist in the database for this test"
+    db_session.add(UserCalling(user_id=second_counselor.id, calling_id=sc_calling.id, slot_number=1))
+    db_session.commit()
+
     # Create high councilors
     hc_calling = db_session.exec(select(Calling).where(Calling.name == "High Councilor")).first()
     assert hc_calling is not None, "High Councilor calling must exist in the database for this test"
@@ -310,13 +323,20 @@ def test_kanban_flow_call(
     current_stage = get_current_proposal_status(db_session.get(CallingProposal, proposal_id), db_session)
     assert current_stage == KanbanStages.SP_APPROVAL
 
-    # SP Approvals - need at least 2
+    # Two approvals are not enough; the default threshold is 3.
     sp_headers = {"Authorization": f"Bearer {login_client(client, stake_president.email, sp_pass)}"}
     r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     assert r.status_code == 200
 
     fc_headers = {"Authorization": f"Bearer {login_client(client, first_councilor.email, fc_pass)}"}
     r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=fc_headers)
+    assert r.status_code == 200
+
+    current_stage = get_current_proposal_status(db_session.get(CallingProposal, proposal_id), db_session)
+    assert current_stage == KanbanStages.SP_APPROVAL
+
+    sc_headers = {"Authorization": f"Bearer {login_client(client, second_counselor.email, sc_pass)}"}
+    r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sc_headers)
     assert r.status_code == 200
 
     # Should now be at HC_APPROVAL
@@ -488,36 +508,41 @@ def test_revert_re_advances_when_interval_votes_meet_threshold(
 
     Under interval-based vote scoping, votes from all intervals the proposal occupied a
     stage are counted together. After reverting SP→HC→SP:
-      - FC's original approval (interval 1) still counts
+      - FC's and SC's original approvals (interval 1) still count
       - Patching SP's approval updates its created_at to now (interval 2) and it also counts
 
-    Combined the two approvals meet the SP_APPROVAL_THRESHOLD (2), so the proposal
+    The three approvals meet the default SP_APPROVAL_THRESHOLD (3), so the proposal
     auto-advances back to HC_APPROVAL. This is the correct behavior: if enough legitimate
     votes exist across all intervals, the business rule is satisfied.
     """
     # Set up stake presidency
     sp, sp_pass = create_user()
     fc, fc_pass = create_user()
-    for u in (sp, fc):
+    sc, sc_pass = create_user()
+    for u in (sp, fc, sc):
         db_session.add(u)
     db_session.commit()
-    for u in (sp, fc):
+    for u in (sp, fc, sc):
         db_session.refresh(u)
 
     sp_calling = db_session.exec(select(Calling).where(Calling.name == "Stake President")).first()
     fc_calling = db_session.exec(select(Calling).where(Calling.name == "Stake First Counselor")).first()
+    sc_calling = db_session.exec(select(Calling).where(Calling.name == "Stake Second Counselor")).first()
     db_session.add(UserCalling(user_id=sp.id, calling_id=sp_calling.id, slot_number=1))
     db_session.add(UserCalling(user_id=fc.id, calling_id=fc_calling.id, slot_number=1))
+    db_session.add(UserCalling(user_id=sc.id, calling_id=sc_calling.id, slot_number=1))
     db_session.commit()
 
-    # Create proposal and collect 2 SP approvals → auto-advances to HC_APPROVAL
+    # Create proposal and collect 3 SP approvals → auto-advances to HC_APPROVAL
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     proposal_id = r.json()["id"]
 
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     fc_headers = {"Authorization": f"Bearer {login_client(client, fc.email, fc_pass)}"}
+    sc_headers = {"Authorization": f"Bearer {login_client(client, sc.email, sc_pass)}"}
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=fc_headers)
+    client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sc_headers)
 
     db_session.expire_all()
     current_stage = get_current_proposal_status(db_session.get(CallingProposal, proposal_id), db_session)
@@ -674,23 +699,27 @@ def test_kanban_flow_release_call(
 # ---------------------------------------------------------------------------
 
 def _setup_sp_users(db_session, create_user):
-    """Create SP + FC users, assign their callings, return ((sp, sp_pass), (fc, fc_pass))."""
+    """Create stake presidency users and return their credentials in calling order."""
     sp, sp_pass = create_user()
     fc, fc_pass = create_user()
-    for u in (sp, fc):
+    sc, sc_pass = create_user()
+    for u in (sp, fc, sc):
         db_session.add(u)
     db_session.commit()
-    for u in (sp, fc):
+    for u in (sp, fc, sc):
         db_session.refresh(u)
 
     sp_calling = db_session.exec(select(Calling).where(Calling.name == "Stake President")).first()
     fc_calling = db_session.exec(select(Calling).where(Calling.name == "Stake First Counselor")).first()
+    sc_calling = db_session.exec(select(Calling).where(Calling.name == "Stake Second Counselor")).first()
     db_session.add(UserCalling(user_id=sp.id, calling_id=sp_calling.id, slot_number=1))
     db_session.add(UserCalling(user_id=fc.id, calling_id=fc_calling.id, slot_number=1))
+    db_session.add(UserCalling(user_id=sc.id, calling_id=sc_calling.id, slot_number=1))
     db_session.commit()
     db_session.refresh(sp)
     db_session.refresh(fc)
-    return (sp, sp_pass), (fc, fc_pass)
+    db_session.refresh(sc)
+    return (sp, sp_pass), (fc, fc_pass), (sc, sc_pass)
 
 
 def test_board_baseline_sp_approval_count(
@@ -700,13 +729,13 @@ def test_board_baseline_sp_approval_count(
 
     Also asserts that the requesting user (admin, who did not vote) sees current_stage_vote=None.
     """
-    (sp, sp_pass), _ = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), _, _ = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
     proposal_id = r.json()["id"]
 
-    # Only one SP vote — threshold is 2 so proposal stays at SP_APPROVAL
+    # One SP vote is below the default threshold of 3.
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     assert r.status_code == 200
@@ -728,8 +757,8 @@ def test_board_baseline_sp_approval_count(
 def test_board_count_resets_after_sp_to_hc_advance(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
-    """2 SP approvals auto-advance to HC_APPROVAL → board['1'] returns stage_approval_count=0."""
-    (sp, sp_pass), (fc, fc_pass) = _setup_sp_users(db_session, create_user)
+    """3 SP approvals auto-advance to HC_APPROVAL → board['1'] returns stage_approval_count=0."""
+    (sp, sp_pass), (fc, fc_pass), (sc, sc_pass) = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
@@ -737,9 +766,11 @@ def test_board_count_resets_after_sp_to_hc_advance(
 
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     fc_headers = {"Authorization": f"Bearer {login_client(client, fc.email, fc_pass)}"}
+    sc_headers = {"Authorization": f"Bearer {login_client(client, sc.email, sc_pass)}"}
 
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=fc_headers)
+    client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sc_headers)
 
     db_session.expire_all()
     assert get_current_proposal_status(db_session.get(CallingProposal, proposal_id), db_session) == KanbanStages.HC_APPROVAL
@@ -763,7 +794,7 @@ def test_board_hc_vote_increments_count(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
     """1 HC vote after advancing to HC_APPROVAL → board['1'] returns stage_approval_count=1."""
-    (sp, sp_pass), (fc, fc_pass) = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), (fc, fc_pass), (sc, sc_pass) = _setup_sp_users(db_session, create_user)
 
     hc_calling = db_session.exec(select(Calling).where(Calling.name == "High Councilor")).first()
     hc_user, hc_pass = create_user()
@@ -780,8 +811,10 @@ def test_board_hc_vote_increments_count(
 
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     fc_headers = {"Authorization": f"Bearer {login_client(client, fc.email, fc_pass)}"}
+    sc_headers = {"Authorization": f"Bearer {login_client(client, sc.email, sc_pass)}"}
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=fc_headers)
+    client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sc_headers)
 
     db_session.expire_all()
     assert get_current_proposal_status(db_session.get(CallingProposal, proposal_id), db_session) == KanbanStages.HC_APPROVAL
@@ -814,7 +847,7 @@ def test_board_revert_preserves_prior_interval_counts(
     auto-advance, then manually force-advances and reverts. The single SP vote from
     interval 1 must still appear in the count after the revert opens interval 2.
     """
-    (sp, sp_pass), _ = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), _, _ = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
@@ -822,7 +855,7 @@ def test_board_revert_preserves_prior_interval_counts(
 
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
 
-    # One SP vote (below threshold=2 → stays at SP_APPROVAL, so we force-advance manually)
+    # One SP vote is below the default threshold of 3, so we force-advance manually.
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
 
     db_session.expire_all()
@@ -866,7 +899,7 @@ def test_board_denial_count_persists_across_revert(
     opens a new interval but leaves the first interval — and FC's denial recorded in it —
     intact in the count.
     """
-    (sp, sp_pass), (fc, fc_pass) = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), (fc, fc_pass), _ = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
@@ -916,7 +949,7 @@ def test_board_bishop_scoped_sees_correct_stage_count(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
     """Bishop sees only their ward's proposals; stage_approval_count is stage-scoped for those proposals."""
-    (sp, sp_pass), _ = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), _, _ = _setup_sp_users(db_session, create_user)
 
     # Create and assign bishop
     bishop_user, bishop_pass = create_user()
@@ -1131,13 +1164,13 @@ def test_board_current_stage_vote_true_after_user_approves(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
     """After voting approve on a proposal, the voter's board fetch shows current_stage_vote=True."""
-    (sp, sp_pass), _ = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), _, _ = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
     proposal_id = r.json()["id"]
 
-    # SP votes approve — threshold is 2 so proposal stays at SP_APPROVAL
+    # One SP approval is below the default threshold of 3.
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     assert r.status_code == 200
@@ -1165,13 +1198,13 @@ def test_board_current_stage_vote_false_after_user_denies(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
     """After voting deny on a proposal, the voter's board fetch shows current_stage_vote=False."""
-    (sp, sp_pass), _ = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), _, _ = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
     proposal_id = r.json()["id"]
 
-    # SP votes deny — threshold is 2 so proposal stays at SP_APPROVAL
+    # One SP denial is below the default threshold of 3.
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=false", headers=sp_headers)
     assert r.status_code == 200
@@ -1199,13 +1232,13 @@ def test_board_current_stage_vote_scoped_per_user(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
     """Voter sees current_stage_vote=True for same proposal that a non-voter sees as None."""
-    (sp, sp_pass), _ = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), _, _ = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
     proposal_id = r.json()["id"]
 
-    # SP votes approve — threshold is 2 so proposal stays at SP_APPROVAL
+    # One SP approval is below the default threshold of 3.
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     r = client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     assert r.status_code == 200
@@ -1243,7 +1276,7 @@ def test_board_current_stage_vote_true_at_hc_stage(
     client: TestClient, auth_headers, db_session: Session, create_user
 ):
     """HC voter sees current_stage_vote=True in the HC_APPROVAL column after casting an approval."""
-    (sp, sp_pass), (fc, fc_pass) = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), (fc, fc_pass), (sc, sc_pass) = _setup_sp_users(db_session, create_user)
 
     hc_calling = db_session.exec(select(Calling).where(Calling.name == "High Councilor")).first()
     hc_user, hc_pass = create_user()
@@ -1258,11 +1291,13 @@ def test_board_current_stage_vote_true_at_hc_stage(
     assert r.status_code == 200
     proposal_id = r.json()["id"]
 
-    # Two SP votes → auto-advances to HC_APPROVAL
+    # Three SP votes → auto-advances to HC_APPROVAL
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     fc_headers = {"Authorization": f"Bearer {login_client(client, fc.email, fc_pass)}"}
+    sc_headers = {"Authorization": f"Bearer {login_client(client, sc.email, sc_pass)}"}
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=fc_headers)
+    client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sc_headers)
 
     db_session.expire_all()
     assert (
@@ -1304,7 +1339,7 @@ def test_board_current_stage_vote_persists_after_revert(
     that were closed by an admin revert. Reverting back to SP_APPROVAL opens a new
     interval but does not void the votes recorded in the earlier interval.
     """
-    (sp, sp_pass), (fc, fc_pass) = _setup_sp_users(db_session, create_user)
+    (sp, sp_pass), (fc, fc_pass), (sc, sc_pass) = _setup_sp_users(db_session, create_user)
 
     r = client.post("/calling-kanban/proposals", json=create_proposal_payload(), headers=auth_headers)
     assert r.status_code == 200
@@ -1313,9 +1348,11 @@ def test_board_current_stage_vote_persists_after_revert(
     sp_headers = {"Authorization": f"Bearer {login_client(client, sp.email, sp_pass)}"}
     fc_headers = {"Authorization": f"Bearer {login_client(client, fc.email, fc_pass)}"}
 
-    # Both SP members vote → auto-advances to HC_APPROVAL (closes the first SP interval)
+    # All three SP members vote → auto-advances to HC_APPROVAL (closes the first SP interval)
+    sc_headers = {"Authorization": f"Bearer {login_client(client, sc.email, sc_pass)}"}
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sp_headers)
     client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=fc_headers)
+    client.post(f"/calling-kanban/proposals/{proposal_id}/approvals?approved=true", headers=sc_headers)
 
     db_session.expire_all()
     assert (

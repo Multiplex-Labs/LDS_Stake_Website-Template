@@ -361,7 +361,7 @@ def update_proposal_status(proposal:CallingProposal, session: Session, discord_b
         
     Note:
         - Approval thresholds are configurable via environment variables:
-          SP_APPROVAL_THRESHOLD (default: 2), HC_APPROVAL_THRESHOLD (default: 3)
+          SP_APPROVAL_THRESHOLD (default: 3), HC_APPROVAL_THRESHOLD (default: 3)
         - All approvals in the current stage must be positive for advancement
         - The updater_id for automatic updates is set to the most recent approver
         - For new callings advancing from HC_APPROVAL, a CallingInterview record is created here.

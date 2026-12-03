@@ -91,11 +91,11 @@ class CallingProposalWithCounts(BaseModel):
 
 def _proposal_statement_for_user(current_user: User, session: Session):
     """Return a SELECT scoped to what current_user is allowed to see, or raise 403."""
-    if user_has_permission(current_user, Permission.VIEW_CALLING_PROPOSALS, session):
-        return select(CallingProposal)
     if user_has_calling(current_user, BISHOP_CALLING_NAME):
         bishop_ward = get_bishops_ward(session, current_user)
         return select(CallingProposal).where(CallingProposal.ward_id == bishop_ward.id)
+    if user_has_permission(current_user, Permission.VIEW_CALLING_PROPOSALS, session):
+        return select(CallingProposal)
     raise HTTPException(status_code=403, detail="Not authorized to view calling proposals")
 
 
